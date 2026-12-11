@@ -44,8 +44,14 @@ const NEST_HTTP_DECORATORS = new Set([
 
 const WORKER_DIR_RE = /(?:^|\/)(workers?|jobs?|consumers?|queues?)\//i;
 const WORKER_PACKAGE_ROOT_RE = /(?:^|\/)workers?\/(?:src|lib|app|utils|helpers)\//i;
+const FRONTEND_WORKER_DIR_RE =
+  /(?:^|\/)(?:web|client|frontend|browser|public|ui|editor-ui)\//i;
+const WORKER_HELPER_SUBPATH_RE =
+  /(?:^|\/)(?:workers?|jobs?|consumers?|queues?)\/(?:.*\/)?(?:utils?|helpers?|config|parse|types?|schema|constants?|limits?|common|shared|shared-utils|base|index|coordinator|__fixtures__|fixtures)(?:\/|\.[jt]sx?$)/i;
 const HTTP_ROUTE_DIR_RE = /(?:^|\/)(api|routes?|controllers?)\//i;
 const WORKER_NAME_RE = /^(process|consume|handle)[A-Z]\w*(Job|Message|Event|Task|Queue)$/;
+const WORKER_HELPER_NAME_RE =
+  /^(?:is|has|can|should|get|set|init|create|make|build|parse|format|calc|compute|normalize|assert|check|validate|reset|register|unregister|select|ensure|prepare|queue|enqueue|add|require|generate|with|to|from|map|filter|apply|resolve|migrate|bootstrap|delete|remove|drop|destroy|close|stop|teardown|setup|configure|load|save|read|write|store|find|lookup|list|count|extract|convert|encode|decode|serialize|deserialize|wrap|unwrap|log|debug|warn|error)[A-Z]/;
 
 const CLOUDFLARE_PAGES_DIR_RE = /(?:^|\/)functions\//i;
 const CLOUDFLARE_PAGES_HANDLERS = new Set([
@@ -64,7 +70,7 @@ const LAMBDA_TYPE_RE = /(Event|APIGateway|SQS|EventBridge|Scheduled)/;
 const LAMBDA_QUEUE_TYPE_RE = /(SQSEvent|SQSHandler|EventBridge|Scheduled)/i;
 const RESOLVER_FILE_RE = /resolver/i;
 
-const OTEL_SPAN_METHODS = new Set(['startActiveSpan', 'startSpan']);
+const OTEL_SPAN_METHODS = new Set(['startActiveSpan', 'startSpan', 'withSpan']);
 const GENERIC_SPAN_NAMES = new Set([
   'handler',
   'fn',
@@ -75,7 +81,8 @@ const GENERIC_SPAN_NAMES = new Set([
 ]);
 
 const OTEL_METRIC_VALUE_ATTR_METHODS = new Set(['add', 'record']);
-const PROM_METRIC_ATTR_METHODS = new Set(['inc', 'dec', 'observe', 'set', 'labels']);
+const PROM_METRIC_ONE_OR_TWO_ARG_METHODS = new Set(['inc', 'dec', 'labels']);
+const PROM_METRIC_TWO_ARG_LABEL_METHODS = new Set(['set', 'observe']);
 const PROM_METRIC_CTORS = new Set(['Counter', 'Histogram', 'Gauge', 'Summary']);
 
 const BROWSER_EXCLUDED_SERVER_PATH_RE =
@@ -124,6 +131,108 @@ const HIGH_CARDINALITY_LABEL_KEY_RE =
 
 const HIGH_CARDINALITY_VALUE_RE =
   /\b(?:req|request)\.(?:url|originalUrl|path)\b|\b(?:err|error)\.(?:message|stack)\b|\bDate\.now\s*\(|\bnew\s+Date\s*\(|\b(?:crypto\.)?randomUUID\s*\(|\buuid(?:v[147])?\s*\(|\bMath\.random\s*\(/;
+
+const PII_KEY_RE =
+  /^(?:password|passwd|pwd|secret|clientsecret|apikey|accesstoken|refreshtoken|authtoken|bearertoken|authorization|cookie|setcookie|ssn|socialsecurity|socialsecuritynumber|creditcard|cardnumber|cvv|cvc|pan|iban|email|useremail|customeremail|phone|phonenumber|mobilephone|dateofbirth|dob|privatekey|taxid)$/i;
+
+const PII_VALUE_RE =
+  /\b(?:req|request)\.headers(?:\[['"`](?:authorization|cookie|x-api-key|cf-access-jwt-assertion)['"`]\]|\.(?:authorization|cookie)\b|\.get\s*\(\s*['"`](?:authorization|cookie|x-api-key|cf-access-jwt-assertion)['"`]\s*\))|\b(?:process\.)?env(?:\.[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS)\b|\.(?:PRIVATE_[A-Z0-9_]+|OWNER_EMAIL)\b|\[['"`][A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS|PRIVATE_[A-Z0-9_]+|OWNER_EMAIL)['"`]\])/i;
+
+const LOGGER_RECEIVER_RE = /(?:^|\.)(?:logger|log)$/i;
+const LOGGER_METHODS = new Set(['trace', 'debug', 'info', 'warn', 'error', 'fatal']);
+const CONSOLE_LOG_METHODS = new Set(['log', 'info', 'warn', 'error', 'debug']);
+const BENIGN_PROMISE_CATCH_RE =
+  /\.(?:json|text|arrayBuffer|blob|close|disconnect|destroy|quit|abort|unlink|obliterate|rm)\s*\([^)]*\)$|JSON\.parse\s*\(/;
+
+function isEmptyPromiseCatchBody(fn: ts.ArrowFunction | ts.FunctionExpression): boolean {
+  if (!ts.isBlock(fn.body)) {
+    return false;
+  }
+  if (fn.body.statements.length === 0) {
+    return true;
+  }
+  if (fn.body.statements.length === 1) {
+    const stmt = fn.body.statements[0]!;
+    return ts.isReturnStatement(stmt) && !stmt.expression;
+  }
+  return false;
+}
+
+function isConstantFallbackPromiseCatchBody(
+  sourceFile: ts.SourceFile,
+  fn: ts.ArrowFunction | ts.FunctionExpression,
+): boolean {
+  const constantRe = /^(?:null|undefined|false|void\s+0|\[\]|\(\{\}\)|\{\})$/;
+  if (ts.isBlock(fn.body)) {
+    if (fn.body.statements.length !== 1) {
+      return false;
+    }
+    const stmt = fn.body.statements[0]!;
+    if (!ts.isReturnStatement(stmt) || !stmt.expression) {
+      return false;
+    }
+    return constantRe.test(stmt.expression.getText(sourceFile).trim());
+  }
+  return constantRe.test(fn.body.getText(sourceFile).trim());
+}
+
+function isDiscardedPromiseCatch(sourceFile: ts.SourceFile, callNode: ts.CallExpression): boolean {
+  let current: ts.Node = callNode;
+  while (current.parent) {
+    const parent = current.parent;
+    if (ts.isParenthesizedExpression(parent) || ts.isAwaitExpression(parent)) {
+      current = parent;
+      continue;
+    }
+    if (ts.isVoidExpression(parent) || ts.isExpressionStatement(parent)) {
+      return true;
+    }
+    if (ts.isCallExpression(parent)) {
+      const calleeText = parent.expression.getText(sourceFile);
+      return /(?:^|\.)waitUntil$/.test(calleeText);
+    }
+    return false;
+  }
+  return false;
+}
+
+function isPiiKey(raw: string): boolean {
+  return PII_KEY_RE.test(normalizeMetricLabelKey(raw));
+}
+
+function inspectPiiObject(
+  sourceFile: ts.SourceFile,
+  obj: ts.ObjectLiteralExpression,
+): { keys: string[]; values: string[] } {
+  const keys = new Set<string>();
+  const values = new Set<string>();
+
+  for (const prop of obj.properties) {
+    if (ts.isShorthandPropertyAssignment(prop)) {
+      const key = prop.name.text;
+      if (isPiiKey(key)) {
+        keys.add(key);
+      }
+      continue;
+    }
+    if (!ts.isPropertyAssignment(prop)) {
+      continue;
+    }
+    const key = prop.name.getText(sourceFile).replace(/^['"]|['"]$/g, '');
+    if (key && isPiiKey(key)) {
+      keys.add(key);
+    }
+    const valText = prop.initializer.getText(sourceFile);
+    if (PII_VALUE_RE.test(valText)) {
+      values.add(valText);
+    }
+  }
+
+  return {
+    keys: Array.from(keys),
+    values: Array.from(values),
+  };
+}
 
 function normalizeMetricLabelKey(raw: string): string {
   return raw.replace(/[._\-\s]/g, '').toLowerCase();
@@ -628,7 +737,21 @@ export function extractCodeUnits(
   const isWorkerFile =
     WORKER_DIR_RE.test(normalizedPath) &&
     !WORKER_PACKAGE_ROOT_RE.test(normalizedPath) &&
+    !FRONTEND_WORKER_DIR_RE.test(normalizedPath) &&
+    !WORKER_HELPER_SUBPATH_RE.test(normalizedPath) &&
     !HTTP_ROUTE_DIR_RE.test(normalizedPath);
+  const isWorkerEntrypointExport = (
+    name: string,
+    fn: ts.FunctionLikeDeclarationBase,
+  ): boolean => {
+    if (WORKER_NAME_RE.test(name)) {
+      return true;
+    }
+    if (!isWorkerFile) {
+      return false;
+    }
+    return hasAsyncModifier(fn) && !WORKER_HELPER_NAME_RE.test(name);
+  };
   const isCloudflarePagesFile = CLOUDFLARE_PAGES_DIR_RE.test(normalizedPath);
   const isNextRouteFile = /(?:^|\/)route\.[jt]sx?$/i.test(normalizedPath);
   const isNextPagesApiFile = /(?:^|\/)pages\/api\/.+\.[jt]s$/i.test(normalizedPath);
@@ -1080,7 +1203,7 @@ export function extractCodeUnits(
         }
       } else if (
         hasExportModifier(node) &&
-        (isWorkerFile || WORKER_NAME_RE.test(fnName))
+        isWorkerEntrypointExport(fnName, node)
       ) {
         registerUnit(
           node,
@@ -1180,7 +1303,7 @@ export function extractCodeUnits(
               unwrapped.wrapperCalleeText,
             );
           }
-        } else if (isWorkerFile || WORKER_NAME_RE.test(varName)) {
+        } else if (isWorkerEntrypointExport(varName, unwrapped.fn)) {
           registerUnit(
             unwrapped.fn,
             [unwrapped.fn, decl, node],
@@ -1389,6 +1512,34 @@ export function extractCodeUnits(
           spanNameIssue: issue,
           spanNameRaw: raw,
         });
+
+        if (calleeName === 'withSpan' && node.arguments.length >= 2) {
+          const maybeAttrs = unwrapExpression(node.arguments[1]!);
+          if (ts.isObjectLiteralExpression(maybeAttrs)) {
+            const pii = inspectPiiObject(sourceFile, maybeAttrs);
+            if (pii.keys.length > 0 || pii.values.length > 0) {
+              const range = getLineRange(sourceFile, node);
+              const piiIgnored = hasIgnoreDirective(
+                sourceFile,
+                [node, maybeAttrs, findEnclosingStatement(node)],
+                'pii-in-telemetry',
+              );
+              units.push({
+                ruleId: 'pii-in-telemetry',
+                kind: 'pii-in-telemetry',
+                symbolName: `${calleeName}(${raw})`,
+                framework: 'opentelemetry',
+                startLine: range.startLine,
+                endLine: range.endLine,
+                lineCount: Math.max(1, range.endLine - range.startLine + 1),
+                ignored: piiIgnored,
+                foundSignals: [],
+                piiKeys: pii.keys,
+                piiValues: pii.values,
+              });
+            }
+          }
+        }
       }
 
       if (ts.isPropertyAccessExpression(node.expression)) {
@@ -1410,8 +1561,10 @@ export function extractCodeUnits(
               framework = 'opentelemetry';
             }
           } else if (
-            PROM_METRIC_ATTR_METHODS.has(methodName) &&
-            node.arguments.length >= 1
+            (PROM_METRIC_ONE_OR_TWO_ARG_METHODS.has(methodName) &&
+              node.arguments.length >= 1) ||
+            (PROM_METRIC_TWO_ARG_LABEL_METHODS.has(methodName) &&
+              node.arguments.length >= 2)
           ) {
             const candidate = unwrapExpression(node.arguments[0]!);
             if (ts.isObjectLiteralExpression(candidate)) {
@@ -1447,6 +1600,195 @@ export function extractCodeUnits(
                 cardinalityValues: values,
               });
             }
+
+            const pii = inspectPiiObject(sourceFile, attrObj);
+            if (pii.keys.length > 0 || pii.values.length > 0) {
+              const { startLine, endLine } = getLineRange(sourceFile, node);
+              const anchorNodes = [node, attrObj, findEnclosingStatement(node)];
+              const ignored = hasIgnoreDirective(
+                sourceFile,
+                anchorNodes,
+                'pii-in-telemetry',
+              );
+              units.push({
+                ruleId: 'pii-in-telemetry',
+                kind: 'pii-in-telemetry',
+                symbolName: `${receiverText}.${methodName}`,
+                framework,
+                startLine,
+                endLine,
+                lineCount: Math.max(1, endLine - startLine + 1),
+                ignored,
+                foundSignals: [],
+                piiKeys: pii.keys,
+                piiValues: pii.values,
+              });
+            }
+          }
+        }
+
+        if (methodName === 'setAttribute' && node.arguments.length >= 2) {
+          const attrKey = getStringLiteralText(node.arguments[0]);
+          const valText = node.arguments[1]!.getText(sourceFile);
+          const keys = attrKey && isPiiKey(attrKey) ? [attrKey] : [];
+          const values = PII_VALUE_RE.test(valText) ? [valText] : [];
+          if (keys.length > 0 || values.length > 0) {
+            const { startLine, endLine } = getLineRange(sourceFile, node);
+            const anchorNodes = [node, findEnclosingStatement(node)];
+            const ignored = hasIgnoreDirective(
+              sourceFile,
+              anchorNodes,
+              'pii-in-telemetry',
+            );
+            units.push({
+              ruleId: 'pii-in-telemetry',
+              kind: 'pii-in-telemetry',
+              symbolName: `${receiverText}.setAttribute`,
+              framework: 'opentelemetry',
+              startLine,
+              endLine,
+              lineCount: Math.max(1, endLine - startLine + 1),
+              ignored,
+              foundSignals: [],
+              piiKeys: keys,
+              piiValues: values,
+            });
+          }
+        } else if (
+          (methodName === 'setAttributes' && node.arguments.length >= 1) ||
+          (methodName === 'addEvent' && node.arguments.length >= 2)
+        ) {
+          const rawArg = methodName === 'setAttributes' ? node.arguments[0]! : node.arguments[1]!;
+          const objArg = unwrapExpression(rawArg);
+          if (ts.isObjectLiteralExpression(objArg)) {
+            const pii = inspectPiiObject(sourceFile, objArg);
+            if (pii.keys.length > 0 || pii.values.length > 0) {
+              const { startLine, endLine } = getLineRange(sourceFile, node);
+              const anchorNodes = [node, objArg, findEnclosingStatement(node)];
+              const ignored = hasIgnoreDirective(
+                sourceFile,
+                anchorNodes,
+                'pii-in-telemetry',
+              );
+              units.push({
+                ruleId: 'pii-in-telemetry',
+                kind: 'pii-in-telemetry',
+                symbolName: `${receiverText}.${methodName}`,
+                framework: 'opentelemetry',
+                startLine,
+                endLine,
+                lineCount: Math.max(1, endLine - startLine + 1),
+                ignored,
+                foundSignals: [],
+                piiKeys: pii.keys,
+                piiValues: pii.values,
+              });
+            }
+          }
+        } else if (
+          LOGGER_RECEIVER_RE.test(receiverText) &&
+          LOGGER_METHODS.has(methodName)
+        ) {
+          const allKeys = new Set<string>();
+          const allValues = new Set<string>();
+          for (const rawArg of node.arguments) {
+            const argExpr = unwrapExpression(rawArg);
+            if (ts.isObjectLiteralExpression(argExpr)) {
+              const pii = inspectPiiObject(sourceFile, argExpr);
+              for (const k of pii.keys) allKeys.add(k);
+              for (const v of pii.values) allValues.add(v);
+            } else {
+              const argText = rawArg.getText(sourceFile);
+              if (PII_VALUE_RE.test(argText)) {
+                allValues.add(argText);
+              }
+            }
+          }
+          if (allKeys.size > 0 || allValues.size > 0) {
+            const { startLine, endLine } = getLineRange(sourceFile, node);
+            const anchorNodes = [node, findEnclosingStatement(node)];
+            const ignored = hasIgnoreDirective(
+              sourceFile,
+              anchorNodes,
+              'pii-in-telemetry',
+            );
+            units.push({
+              ruleId: 'pii-in-telemetry',
+              kind: 'pii-in-telemetry',
+              symbolName: `${receiverText}.${methodName}`,
+              framework: 'structured-log',
+              startLine,
+              endLine,
+              lineCount: Math.max(1, endLine - startLine + 1),
+              ignored,
+              foundSignals: [],
+              piiKeys: Array.from(allKeys),
+              piiValues: Array.from(allValues),
+            });
+          }
+        } else if (
+          receiverText === 'console' &&
+          CONSOLE_LOG_METHODS.has(methodName)
+        ) {
+          const leakedValues = new Set<string>();
+          for (const rawArg of node.arguments) {
+            const argText = rawArg.getText(sourceFile);
+            if (PII_VALUE_RE.test(argText)) {
+              leakedValues.add(argText);
+            }
+          }
+          if (leakedValues.size > 0) {
+            const { startLine, endLine } = getLineRange(sourceFile, node);
+            const ignored = hasIgnoreDirective(
+              sourceFile,
+              [node, findEnclosingStatement(node)],
+              'pii-in-telemetry',
+            );
+            units.push({
+              ruleId: 'pii-in-telemetry',
+              kind: 'pii-in-telemetry',
+              symbolName: `console.${methodName}`,
+              framework: 'console',
+              startLine,
+              endLine,
+              lineCount: Math.max(1, endLine - startLine + 1),
+              ignored,
+              foundSignals: [],
+              piiKeys: [],
+              piiValues: Array.from(leakedValues),
+            });
+          }
+        } else if (
+          methodName === 'catch' &&
+          node.arguments.length === 1 &&
+          ts.isCallExpression(unwrapExpression(node.expression.expression)) &&
+          !BENIGN_PROMISE_CATCH_RE.test(receiverText)
+        ) {
+          const unwrapped = unwrapFunctionArg(sourceFile, node.arguments[0]!);
+          const isSilentCatch =
+            unwrapped !== null &&
+            (isEmptyPromiseCatchBody(unwrapped.fn) ||
+              (isConstantFallbackPromiseCatchBody(sourceFile, unwrapped.fn) &&
+                isDiscardedPromiseCatch(sourceFile, node)));
+          if (unwrapped && isSilentCatch) {
+            const { startLine, endLine } = getLineRange(sourceFile, node);
+            const ignored = hasIgnoreDirective(
+              sourceFile,
+              [node, unwrapped.fn, findEnclosingStatement(node)],
+              'error-swallowing',
+            );
+            units.push({
+              ruleId: 'error-swallowing',
+              kind: 'catch-block',
+              symbolName: '.catch()',
+              framework: 'typescript',
+              startLine,
+              endLine,
+              lineCount: Math.max(1, endLine - startLine + 1),
+              ignored,
+              foundSignals: [],
+              rethrows: false,
+            });
           }
         }
       }

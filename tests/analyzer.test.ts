@@ -1136,3 +1136,179 @@ export async function scrape(page: any) {
     ],
   );
 });
+
+test('pii-in-telemetry flags sensitive keys and auth headers in spans, logs, and metrics while ignoring non-telemetry code', () => {
+  const code = `
+function handleAuth(span: any, req: any, user: any) {
+  span.setAttribute('email', user.email);
+  span.setAttributes({ auth_token: req.headers.authorization, plan: 'pro' });
+  logger.info({ password: user.password, ssn: user.ssn }, 'user login');
+  loginCounter.add(1, { credit_card: user.card, region: 'eu' });
+
+  span.setAttribute('plan', 'pro');
+  logger.info({ userTier: 'enterprise', status: 200 }, 'ok');
+  const formPayload = { email: user.email, password: user.password };
+  emailQueue.add('welcome', formPayload);
+
+  // telemetry-prs-ignore: pii-in-telemetry
+  logger.debug({ email: user.email }, 'redacted downstream');
+}
+`;
+
+  const report = analyzeTargets(
+    [{ filePath: 'src/auth.ts', content: code }],
+    DEFAULT_CONFIG,
+  );
+
+  const piiFindings = report.findings.filter((f) => f.ruleId === 'pii-in-telemetry');
+  assert.equal(piiFindings.length, 4);
+  assert.ok(piiFindings.every((f) => f.impact === 'high'));
+  assert.deepEqual(
+    piiFindings.map((f) => f.symbolName),
+    ['span.setAttribute', 'span.setAttributes', 'logger.info', 'loginCounter.add'],
+  );
+  assert.ok(piiFindings[0]?.message.includes('`email`'));
+  assert.ok(piiFindings[1]?.message.includes('`auth_token`'));
+  assert.ok(piiFindings[1]?.message.includes('`req.headers.authorization`'));
+  assert.ok(piiFindings[2]?.message.includes('`password`'));
+  assert.ok(piiFindings[2]?.message.includes('`ssn`'));
+  assert.ok(piiFindings[3]?.message.includes('`credit_card`'));
+});
+
+test('checks withSpan wide-event names and attrs, env secret leaks, and silent Promise .catch swallowers', () => {
+  const code = `
+async function runWorker(env: any, req: any, ctx: any, queue: any, target: { id: string }) {
+  await withSpan(\`check.\${target.id}\`, { email: env.OWNER_EMAIL, ok: true }, async (span: any) => {
+    logger.info('debug target', { secret: env.PRIVATE_TARGETS });
+    console.log('key', env.RESEND_API_KEY);
+    console.log('healthy', target.id);
+    span.setAttribute('jwt', req.headers.get('cf-access-jwt-assertion'));
+  });
+
+  await notifyWebhook(target).catch(() => {});
+  await purgeCache(target).catch(() => null);
+  ctx.waitUntil(sendMetric(target).catch(() => null));
+  const workers = await queue.getWorkers().catch(() => null);
+  const firstError = new Promise<never>((_, reject) => queue.once('error', reject));
+  firstError.catch(() => undefined);
+  await queue.close().catch(() => undefined);
+  const body = await req.json().catch(() => null);
+  const res = await checkTarget(target).catch((e: unknown) => ({ ok: false, error: String(e) }));
+  return { body, res, workers };
+}
+`;
+
+  const report = analyzeTargets(
+    [{ filePath: 'worker/src/runner.ts', content: code }],
+    DEFAULT_CONFIG,
+  );
+
+  assert.deepEqual(
+    report.findings.map((f) => ({
+      ruleId: f.ruleId,
+      impact: f.impact,
+      symbolName: f.symbolName,
+    })),
+    [
+      { ruleId: 'otel-naming', impact: 'high', symbolName: 'withSpan(`check.${target.id}`)' },
+      { ruleId: 'pii-in-telemetry', impact: 'high', symbolName: 'withSpan(`check.${target.id}`)' },
+      { ruleId: 'pii-in-telemetry', impact: 'high', symbolName: 'logger.info' },
+      { ruleId: 'pii-in-telemetry', impact: 'high', symbolName: 'console.log' },
+      { ruleId: 'pii-in-telemetry', impact: 'high', symbolName: 'span.setAttribute' },
+      { ruleId: 'error-swallowing', impact: 'medium', symbolName: '.catch()' },
+      { ruleId: 'error-swallowing', impact: 'medium', symbolName: '.catch()' },
+      { ruleId: 'error-swallowing', impact: 'medium', symbolName: '.catch()' },
+    ],
+  );
+});
+
+test('ignores ORM .set() and Queue.getInstance().add() in metric-cardinality while keeping 2-arg prom-client .set/.observe', () => {
+  const code = `
+async function updateRecords(db: any, tx: any, connection: any, constantsFile: any, userId: string, orderId: string) {
+  await db.update(userTable).set({ email: '', updatedAt: new Date() });
+  await tx.updateTable('album').set({ deletedAt: new Date() });
+  await connection.createQueryBuilder().update().set({ id: 2, updatedAt: new Date() });
+  constantsFile.getVariableDeclaration('X')?.set({ initializer: \`Symbol('\${userId}')\` });
+  await BatchActionQueue.getInstance()?.add(QueueJobs.Run, { id: randomUUID(), timestamp: new Date() });
+  await EvalExecutionQueue.getInstance({ shardingKey: userId })?.add(QueueName.Eval, { orgId: userId });
+
+  activeSessionsGauge.set({ user_id: userId }, 1);
+  orderDurationHistogram.observe({ orderId }, 0.42);
+}
+`;
+
+  const report = analyzeTargets(
+    [{ filePath: 'src/services/orders.ts', content: code }],
+    DEFAULT_CONFIG,
+  );
+
+  assert.deepEqual(
+    report.findings.map((f) => ({
+      ruleId: f.ruleId,
+      symbolName: f.symbolName,
+    })),
+    [
+      { ruleId: 'metric-cardinality', symbolName: 'activeSessionsGauge.set' },
+      { ruleId: 'metric-cardinality', symbolName: 'orderDurationHistogram.observe' },
+    ],
+  );
+});
+
+test('skips helper exports and frontend Web Workers in queue-consumers while keeping real async worker entrypoints', () => {
+  const workerHelpers = `
+export function isRetryMode(value: string): boolean {
+  const normalized = value.trim().toLowerCase();
+  return normalized === 'normal' || normalized === 'guaranteed';
+}
+
+export function computeRetryDelayMs(attempt: number): number {
+  const base = 100 * Math.pow(2, attempt);
+  const jitter = Math.random() * base;
+  return Math.round(base + jitter);
+}
+
+export async function getBatchQueue(registry: any) {
+  const name = 'BatchQueue';
+  const existing = await registry.lookup(name);
+  return existing;
+}
+
+export async function execBatchJob(job: any) {
+  const payload = await loadBatch(job.data.id);
+  const saved = await persistBatch(payload);
+  return saved;
+}
+`;
+
+  const frontendWebWorker = `
+export async function hashFileWasm(file: File): Promise<string> {
+  const bytes = await file.arrayBuffer();
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Buffer.from(digest).toString('hex');
+}
+`;
+
+  const report = analyzeTargets(
+    [
+      { filePath: 'packages/server/src/workers/batch.ts', content: workerHelpers },
+      { filePath: 'web/src/lib/workers/hash-file.ts', content: frontendWebWorker },
+      { filePath: 'packages/server/src/workers/config/parse.ts', content: 'export async function loadWorkerConfig(env: any) {\n  const raw = await readCfg(env);\n  const parsed = JSON.parse(raw);\n  return parsed;\n}\n' },
+    ],
+    DEFAULT_CONFIG,
+  );
+
+  assert.deepEqual(
+    report.findings.map((f) => ({
+      filePath: f.filePath,
+      ruleId: f.ruleId,
+      symbolName: f.symbolName,
+    })),
+    [
+      {
+        filePath: 'packages/server/src/workers/batch.ts',
+        ruleId: 'queue-consumers',
+        symbolName: 'execBatchJob',
+      },
+    ],
+  );
+});

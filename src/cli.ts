@@ -24,12 +24,12 @@ import type { TelemetryConfig } from './types.ts';
 
 function printUsage(): void {
   console.log(`Usage:
-  telemetry-prs check [--base <ref>] [--config <path>] [--block-on none|high|medium|low] [--format text|markdown|json|sarif]
+  telemetry-prs check [--base <ref> | --staged] [--config <path>] [--block-on none|high|medium|low] [--format text|markdown|json|sarif]
   telemetry-prs scan <dir-or-file> [--config <path>] [--block-on none|high|medium|low] [--format text|markdown|json|sarif]
   telemetry-prs init [--workflow] [--force]
 
 Commands:
-  check   Analyze git diff against <ref> (default: HEAD; or staged/working tree)
+  check   Analyze git diff against <ref> (default: HEAD; or --staged for pre-commit/agent hooks)
   scan    Scan all matching TS/JS files in a directory or single file (ignores git diff)
   init    Generate .telemetry-prs.yml tailored to your repo (and optional GitHub workflow)
 `);
@@ -41,7 +41,15 @@ function collectFilesRecursive(
   config: TelemetryConfig,
   out: string[],
 ): void {
-  const stat = fs.statSync(targetPath);
+  let stat: fs.Stats;
+  try {
+    stat = targetPath === rootDir ? fs.statSync(targetPath) : fs.lstatSync(targetPath);
+  } catch {
+    return;
+  }
+  if (stat.isSymbolicLink()) {
+    return;
+  }
   if (stat.isFile()) {
     const rel = path.relative(rootDir, targetPath).replace(/\\/g, '/');
     if (shouldCheckFile(rel, config)) {
@@ -49,9 +57,20 @@ function collectFilesRecursive(
     }
     return;
   }
+  if (!stat.isDirectory()) {
+    return;
+  }
 
-  for (const entry of fs.readdirSync(targetPath, { withFileTypes: true })) {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(targetPath, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  for (const entry of entries) {
     if (
+      entry.isSymbolicLink() ||
       entry.name === 'node_modules' ||
       entry.name === '.git' ||
       entry.name === '.yarn' ||
@@ -126,9 +145,12 @@ function main(): void {
 
   if (command === 'check') {
     const baseRef = parseFlag(args, '--base');
-    const gitArgs = baseRef
-      ? ['diff', '-U0', `${baseRef}...HEAD`]
-      : ['diff', '-U0', 'HEAD'];
+    const staged = args.includes('--staged');
+    const gitArgs = staged
+      ? ['diff', '-U0', '--cached']
+      : baseRef
+        ? ['diff', '-U0', `${baseRef}...HEAD`]
+        : ['diff', '-U0', 'HEAD'];
 
     const diffText = execFileSync('git', gitArgs, {
       cwd,
